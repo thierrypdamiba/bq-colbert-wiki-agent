@@ -42,10 +42,10 @@ base_image = (
         "qdrant-client>=1.12.0",
         # Embeddings
         "openai>=1.50.0",
-        "cohere>=5.0.0",
         # Data processing
         "pyarrow>=15.0.0",
         "pandas>=2.2.0",
+        "datasets>=2.20.0",  # HuggingFace datasets
         # Utils
         "tqdm>=4.66.0",
         "python-dotenv>=1.0.0",
@@ -687,6 +687,237 @@ def show_results() -> str:
         output.append("  ".join(f"{v:<15}" for v in row))
 
     return "\n".join(output)
+
+
+# =============================================================================
+# Quick Experiment from HuggingFace
+# =============================================================================
+
+@app.function(
+    image=base_image,
+    volumes={"/results": results_volume},
+    timeout=3600 * 2,
+    secrets=[
+        modal.Secret.from_name("qdrant"),
+        modal.Secret.from_name("openai"),
+    ],
+    cpu=4,
+    memory=8192,
+)
+def run_wiki_experiment(
+    config_name: str = "openai_256_mrl",
+    num_samples: int = 5000,
+    dataset_name: str = "wikipedia",
+    dataset_config: str = "20220301.simple",
+) -> Dict:
+    """
+    Run experiment by downloading Wikipedia directly from HuggingFace.
+
+    Args:
+        config_name: Config to test (openai_256_mrl, openai_512_mrl, etc.)
+        num_samples: Number of Wikipedia articles to embed
+        dataset_name: HuggingFace dataset name
+        dataset_config: Dataset config (20220301.simple for Simple English Wikipedia)
+    """
+    import time
+    import uuid
+    import openai
+    from datasets import load_dataset
+    from qdrant_client import QdrantClient
+    from qdrant_client.models import (
+        Distance, VectorParams, PointStruct,
+        ScalarQuantization, ScalarType, HnswConfigDiff,
+    )
+
+    config = CONFIGS[config_name]
+    experiment_id = uuid.uuid4().hex[:12]
+    collection_name = f"wiki_exp_{config_name}_{experiment_id}"
+
+    metrics = IngestMetrics(
+        experiment_id=experiment_id,
+        config_name=config.name,
+        config=asdict(config),
+        parquet_file=f"hf://{dataset_name}/{dataset_config}",
+        collection_name=collection_name,
+        started_at=datetime.utcnow().isoformat(),
+    )
+
+    print(f"[{config.name}] Starting experiment {experiment_id}")
+    print(f"  Dataset: {dataset_name}/{dataset_config}")
+    print(f"  Samples: {num_samples}")
+
+    # Get secrets
+    qdrant_url = os.environ.get("QDRANT_URL")
+    qdrant_key = os.environ.get("QDRANT_API_KEY")
+    openai_key = os.environ.get("OPENAI_API_KEY")
+
+    client = QdrantClient(url=qdrant_url, api_key=qdrant_key, timeout=300)
+    openai_client = openai.OpenAI(api_key=openai_key)
+
+    total_start = time.time()
+
+    try:
+        # Load dataset
+        print(f"  Loading dataset from HuggingFace...")
+        ds = load_dataset(dataset_name, dataset_config, split=f"train[:{num_samples}]")
+        metrics.total_rows = len(ds)
+        print(f"  Loaded {len(ds)} articles")
+
+        # Create collection
+        vectors_config = VectorParams(
+            size=config.dimensions,
+            distance=Distance.COSINE,
+            on_disk=config.on_disk,
+        )
+
+        quantization = None
+        if config.use_quantization and config.quantization_type == "int8":
+            quantization = ScalarQuantization(
+                type=ScalarType.INT8,
+                quantile=0.99,
+                always_ram=True,
+            )
+
+        hnsw_config = HnswConfigDiff(m=0) if config.defer_indexing else None
+
+        try:
+            client.delete_collection(collection_name)
+        except:
+            pass
+
+        client.create_collection(
+            collection_name=collection_name,
+            vectors_config=vectors_config,
+            quantization_config=quantization,
+            hnsw_config=hnsw_config,
+            shard_number=config.shard_number,
+        )
+        print(f"  Created collection: {collection_name}")
+
+        # Process in batches
+        total_embedding_time = 0
+        total_upsert_time = 0
+        batch_count = 0
+        vector_count = 0
+
+        for i in range(0, len(ds), config.batch_size):
+            batch = ds[i:i + config.batch_size]
+            texts = [str(t)[:8000] for t in batch["text"] if t]  # Truncate long texts
+            if not texts:
+                continue
+
+            batch_count += 1
+
+            # Embed with OpenAI
+            embed_start = time.time()
+            embed_kwargs = {"model": config.embedding_model, "input": texts}
+            if config.use_mrl:
+                embed_kwargs["dimensions"] = config.dimensions
+
+            response = openai_client.embeddings.create(**embed_kwargs)
+            vectors = [d.embedding for d in response.data]
+            embed_time = (time.time() - embed_start) * 1000
+            total_embedding_time += embed_time
+
+            # Create points
+            points = [
+                PointStruct(
+                    id=uuid.uuid4().hex,
+                    vector=vec,
+                    payload={
+                        "title": batch["title"][j] if j < len(batch["title"]) else "",
+                        "text": texts[j][:1000],
+                        "batch": batch_count,
+                    },
+                )
+                for j, vec in enumerate(vectors)
+            ]
+
+            # Upsert
+            upsert_start = time.time()
+            client.upsert(collection_name=collection_name, points=points, wait=True)
+            upsert_time = (time.time() - upsert_start) * 1000
+            total_upsert_time += upsert_time
+
+            vector_count += len(points)
+
+            if batch_count % 5 == 0 or batch_count == 1:
+                print(f"  Batch {batch_count}: {vector_count:,} vectors - "
+                      f"Embed: {embed_time:.0f}ms, Upsert: {upsert_time:.0f}ms")
+
+        # Re-enable indexing
+        if config.defer_indexing and vector_count > 0:
+            print(f"  Re-enabling HNSW indexing...")
+            index_start = time.time()
+            client.update_collection(
+                collection_name=collection_name,
+                hnsw_config=HnswConfigDiff(m=16),
+            )
+            while True:
+                info = client.get_collection(collection_name)
+                if info.status.value == "green":
+                    break
+                time.sleep(1)
+            print(f"  Indexing done in {(time.time() - index_start):.1f}s")
+
+        total_time = (time.time() - total_start) * 1000
+
+        # Calculate metrics
+        metrics.total_vectors = vector_count
+        metrics.total_batches = batch_count
+        metrics.embedding_time_ms = total_embedding_time
+        metrics.upsert_time_ms = total_upsert_time
+        metrics.total_time_ms = total_time
+        metrics.vectors_per_second = vector_count / (total_time / 1000) if total_time > 0 else 0
+
+        bytes_per_float = 1 if config.use_quantization else 4
+        metrics.estimated_size_mb = (config.dimensions * bytes_per_float * vector_count) / (1024 * 1024)
+
+        # Search latency test
+        print(f"  Running search latency test...")
+        test_texts = [ds[j]["text"][:500] for j in range(min(10, len(ds)))]
+        test_response = openai_client.embeddings.create(
+            model=config.embedding_model,
+            input=test_texts,
+            **({"dimensions": config.dimensions} if config.use_mrl else {}),
+        )
+        test_vecs = [d.embedding for d in test_response.data]
+
+        latencies = []
+        for vec in test_vecs:
+            start = time.time()
+            client.query_points(collection_name=collection_name, query=vec, limit=10)
+            latencies.append((time.time() - start) * 1000)
+
+        latencies.sort()
+        metrics.search_latency_p50_ms = latencies[len(latencies) // 2]
+        metrics.search_latency_p95_ms = latencies[int(len(latencies) * 0.95)]
+
+        metrics.status = "completed"
+        metrics.completed_at = datetime.utcnow().isoformat()
+
+        print(f"\n[{config.name}] COMPLETED:")
+        print(f"  Vectors: {metrics.total_vectors:,}")
+        print(f"  Total time: {metrics.total_time_ms / 1000:.1f}s")
+        print(f"  Throughput: {metrics.vectors_per_second:.1f} vectors/sec")
+        print(f"  Embed time/vec: {total_embedding_time / vector_count:.2f}ms")
+        print(f"  Search P50: {metrics.search_latency_p50_ms:.1f}ms")
+        print(f"  Est. size: {metrics.estimated_size_mb:.2f}MB")
+
+    except Exception as e:
+        metrics.status = "failed"
+        metrics.errors.append(str(e))
+        metrics.completed_at = datetime.utcnow().isoformat()
+        print(f"[{config.name}] FAILED: {e}")
+        import traceback
+        traceback.print_exc()
+
+    # Save results
+    result_path = f"/results/{experiment_id}.json"
+    with open(result_path, "w") as f:
+        json.dump(asdict(metrics), f, indent=2)
+
+    return asdict(metrics)
 
 
 # =============================================================================
